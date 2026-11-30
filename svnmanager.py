@@ -1675,12 +1675,19 @@ function loadTop(){
   $('#pname').textContent = p.name;
   $('#ppath').textContent = p.path;
   $('#btnUp').disabled = $('#btnReveal').disabled = $('#btnClean').disabled = false;
-  $('#cbar').style.display = 'flex';
+  syncCbar();
+}
+// 底部操作栏（提交信息 + 提交/删除）只在「有项目 + 改动页签」时显示。
+// 它是靠 style.display 开关的，只要有一条路径忘了打开（比如看完差异又让列表重新渲染），
+// 操作栏就会一直不见 —— 所以每次渲染都重新算一遍，别靠调用方记得。
+function syncCbar(){
+  const bar = $('#cbar'); if(!bar) return;
+  bar.style.display = (S.tab === 'changes' && S.cur) ? 'flex' : 'none';
 }
 function setTab(t){
   S.tab = t;
   document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('on', e.dataset.tab===t));
-  $('#cbar').style.display = (t==='changes' && S.cur) ? 'flex' : 'none';
+  syncCbar();
   if(!S.cur){ $('#body').innerHTML = '<div class="empty">← 从左侧选择一个项目</div>'; return; }
   if(t==='changes') renderStatus();
   if(t==='log') renderLog();
@@ -1729,6 +1736,7 @@ function topBar(shown, hidden){
 }
 function renderStatus(){
   const el = $('#body');
+  syncCbar();
   const items = visibleItems();
   const hidden = S.showUnver ? 0 : unverCount();
   if(!items.length){
