@@ -445,7 +445,8 @@ def _human_err(text):
     if "e155010" in tl or "was not found" in tl or "找不到节点" in t:
         return "有文件在本地被删掉了但没告诉 SVN：在该文件那一行点「删除」，再提交"
     if "e200009" in tl or "not under version control" in tl:
-        return "有文件还没纳入版本控制：勾上「含未纳管」重新勾选后再提交"
+        return ("有文件还没纳入版本控制（多半是 Word/WPS 的 .~ 临时锁文件）："
+                "这类条目已自动跳过，重新勾选要提交的文件再提交一次")
     if "e170001" in tl or "e215004" in tl or "authorization failed" in tl or "认证失败" in t:
         return "账号或权限不对：SVN 账号没有这个目录的写权限"
     if "e170013" in tl or "e175002" in tl or "e120105" in tl or "e670002" in tl \
@@ -632,6 +633,99 @@ def _byte_tracker(tid, pid):
         time.sleep(1.5)
 
 
+def _is_office_temp(rel):
+    """Word/WPS 打开文档时生成的临时锁文件（.~xxx.docx / ~$xxx.docx）不该进版本库"""
+    name = os.path.basename(rel or "")
+    return name.startswith(".~") or name.startswith("~$")
+
+
+def _split_committable(root, paths):
+    """把选中项分成「能提交的」和「该跳过的」。
+
+    该跳过的有两类，都会让 svn 把整批提交拒掉（E200009）：
+      · gone：工作副本里已经不存在的条目 —— 界面是上次刷新的快照，
+        Word/WPS 临时锁文件随文档关闭就消失，用户还勾着它却已经点不到了；
+      · temp：未纳管的 Office 临时锁文件（.~xxx / ~$xxx）—— 不入库，也不该被 add。
+
+    注意 svn status 对「整个目录都还没纳管」的情况只报顶层目录，不会逐个子文件列出，
+    所以 status 里查不到不能当作「不存在」，还要看磁盘上是否真的在。
+
+    返回 (ok_paths, gone, temp, items)
+    """
+    items, _ = parse_status(root)
+    codes = {i["path"]: i["code"] for i in items}
+    ok, gone, temp = [], [], []
+    for p in paths:
+        c = codes.get(p)
+        if c is None:
+            try:
+                exists = os.path.lexists(safe_join(root, p))
+            except ValueError:
+                exists = False
+            if not exists:
+                gone.append(p)
+                continue
+        # 未纳管的 Office 临时锁文件：不提交、也不 add
+        if c in (None, "?") and _is_office_temp(p):
+            temp.append(p)
+            continue
+        ok.append(p)
+    return ok, gone, temp, items
+
+
+def _needs_add(items, paths):
+    """挑选需要先 svn add 的条目：未纳管的，以及藏在「整目录未纳管」里的新文件"""
+    tracked = {i["path"] for i in items if i["code"] != "?"}
+    return [p for p in paths if p not in tracked and not _is_office_temp(p)]
+
+
+def _add_paths(root, items, paths, runner):
+    """把未纳管项加进版本控制。
+
+    父目录先以 --depth empty 单独加（不然 svn 会报「父目录不在版本库中」，
+    而且递归加目录会把目录里的 Office 临时锁文件一起带进去），再加文件本身。
+    runner(args) -> (rc, 文本行列表)
+    返回 (rc, 输出行, 这次新加的父目录) —— 提交时父目录必须一起进 --targets，
+    否则 svn 会报「父目录不在版本库中，但它的子路径是提交的一部分」。
+    """
+    codes = {i["path"]: i["code"] for i in items}
+    dirs, files = [], []
+    for p in paths:
+        if _is_office_temp(p):
+            continue
+        parts = p.split("/")
+        for k in range(1, len(parts)):
+            anc = "/".join(parts[:k])
+            # 只有 status 明确报「未纳管」的父目录才需要加；
+            # 没出现在 status 里的父目录 = 已纳管且没改动，再加会报 E200009
+            if codes.get(anc) == "?" and anc not in dirs:
+                dirs.append(anc)
+        if p not in files:
+            files.append(p)
+
+    lines_all = []
+    for targets, extra in ((dirs, ["--depth", "empty"]), (files, [])):
+        if not targets:
+            continue
+        fd, tf = tempfile.mkstemp(prefix="svnmg-", suffix=".txt")
+        os.close(fd)
+        try:
+            with open(tf, "w", encoding="utf-8") as f:
+                for t in targets:
+                    f.write(safe_join(root, t) + "\n")
+            rc, lines = runner(["add", "--parents", "--non-interactive"]
+                               + extra + ["--targets", tf])
+            lines_all += lines or []
+            if rc != 0:
+                return rc, lines_all, dirs
+        finally:
+            try:
+                os.unlink(tf)
+            except OSError:
+                pass
+    return 0, lines_all, dirs
+
+
 def start_commit(root, paths, message, add_unversioned=True):
     """启动一个后台提交任务，返回任务 id（前端轮询拿进度）"""
     tid = uuid.uuid4().hex[:10]
@@ -683,33 +777,45 @@ def _commit_worker(tid, root, paths, message, add_unversioned):
         rc, out, err = _cleanup(root)
         log("工作副本就绪" if rc == 0 else "清理提示：" + (out + err).strip()[:200])
 
-        # 1) 未纳管项先 add 进版本控制
+        # 0.5) 提前剔掉「不该也不能提交」的选中项，别让一个幽灵文件挡掉整次提交
+        paths, gone, tempf, items = _split_committable(root, paths)
+        if gone or tempf:
+            for p in gone[:8]:
+                log("跳过（已不在工作副本里）：" + p)
+            for p in tempf[:8]:
+                log("跳过（Word/WPS 临时锁文件，不入库）：" + p)
+            state(total=len(paths), done=0)
+            if not paths:
+                detail = "\n".join(
+                    ["已不在工作副本里：" + p for p in gone]
+                    + ["Word/WPS 临时锁文件（不入库）：" + p for p in tempf])
+                finish(False, detail,
+                       "选中的条目都不能提交（已经不存在 / 只是 Word、WPS 的临时锁文件），"
+                       "重新勾选要提交的文件再提交")
+                return
+
+        # 1) 未纳管项先 add 进版本控制（Office 临时锁文件永不入库）
         if add_unversioned:
-            items, _ = parse_status(root)
-            unver = {i["path"] for i in items if i["code"] == "?"}
-            to_add = [p for p in paths if p in unver]
+            to_add = _needs_add(items, paths)
             if to_add:
                 log("正在加入版本控制：%d 项" % len(to_add))
-                fd, tf = tempfile.mkstemp(prefix="svnmg-", suffix=".txt")
-                os.close(fd)
-                try:
-                    with open(tf, "w", encoding="utf-8") as f:
-                        for p in to_add:
-                            f.write(os.path.join(root, p) + "\n")
-                    add_args = ["add", "--parents", "--non-interactive", "--targets", tf]
-                    rc, lines = _stream_svn(add_args, cwd=root, timeout=900, on_line=log)
-                    if rc != 0 and _looks_locked("\n".join(lines)):
-                        log("遇到残留锁，自动清理后重试…")
-                        _cleanup(root)
-                        rc, lines = _stream_svn(add_args, cwd=root, timeout=900, on_line=log)
-                    if rc != 0:
-                        finish(False, "\n".join(lines), "添加失败（未上传）")
-                        return
-                finally:
-                    try:
-                        os.unlink(tf)
-                    except OSError:
-                        pass
+
+                def _runner(args):
+                    return _stream_svn(args, cwd=root, timeout=900, on_line=log)
+
+                rc, alines, adirs = _add_paths(root, items, to_add, _runner)
+                if rc != 0 and _looks_locked("\n".join(alines)):
+                    log("遇到残留锁，自动清理后重试…")
+                    _cleanup(root)
+                    rc, alines, adirs = _add_paths(root, items, to_add, _runner)
+                if rc != 0:
+                    finish(False, "\n".join(alines), "添加失败（未上传）")
+                    return
+                # 新加的父目录要跟着一起提交，否则 svn 不认子路径
+                for d in adirs:
+                    if d not in paths:
+                        paths.append(d)
+                state(total=len(paths), done=0)
 
         # 1.5) 预检：本地已经不见了、但没标记删除的文件，svn 会直接拒绝整批提交
         chk, _ = parse_status(root)
@@ -781,28 +887,38 @@ def do_commit(root, paths, message, add_unversioned=True):
         return {"ok": False, "output": "没有选中任何文件"}
     if not message.strip():
         return {"ok": False, "output": "提交信息不能为空"}
-    abs_paths = []
-    for rel in paths:
-        abs_paths.append(safe_join(root, rel))
+
+    # 先剔掉不该也不能提交的选中项（已消失的幽灵条目 / Office 临时锁文件），
+    # 否则 svn 会以 E200009 把整批提交拒掉
+    paths, gone, tempf, items = _split_committable(root, paths)
+    if not paths:
+        detail = "\n".join(["已不在工作副本里：" + p for p in gone]
+                           + ["Word/WPS 临时锁文件（不入库）：" + p for p in tempf])
+        return {"ok": False,
+                "output": "选中的条目都不能提交：\n" + detail +
+                          "\n\n（这些条目已自动跳过；重新勾选要提交的文件再提交）"}
+    abs_paths = [safe_join(root, p) for p in paths]
 
     to_add = []
     if add_unversioned:
-        items, _ = parse_status(root)
-        unver = {i["path"] for i in items if i["code"] == "?"}
-        to_add = [p for p in paths if p in unver]
+        to_add = _needs_add(items, paths)
 
     fd, tf = tempfile.mkstemp(prefix="svnmg-", suffix=".txt")
     os.close(fd)
     try:
         if to_add:
-            # 必须先落盘再调用，否则 svn 读到空文件
-            with open(tf, "w", encoding="utf-8") as f:
-                for p in to_add:
-                    f.write(os.path.join(root, p) + "\n")
-            rc, out, err = svn(["add", "--parents", "--non-interactive",
-                                "--targets", tf], cwd=root, timeout=600)
+            def _runner(args):
+                rc0, out0, err0 = svn(args, cwd=root, timeout=600)
+                return rc0, (out0 + err0).splitlines()
+
+            rc, alines, adirs = _add_paths(root, items, to_add, _runner)
             if rc != 0:
-                return {"ok": False, "output": ("添加失败:\n" + (out + err)).strip()}
+                return {"ok": False, "output": ("添加失败:\n" + "\n".join(alines)).strip()}
+            # 新加的父目录要跟着一起提交，否则 svn 不认子路径
+            for d in adirs:
+                if d not in paths:
+                    paths.append(d)
+            abs_paths = [safe_join(root, p) for p in paths]
         with open(tf, "w", encoding="utf-8") as f:
             for p in abs_paths:
                 f.write(p + "\n")
@@ -1577,16 +1693,29 @@ async function loadStatus(){
   $('#body').classList.remove('loading');
   if(d.error){ $('#body').innerHTML = `<div class="empty">✗ ${esc(d.error)}</div>`; return; }
   S.items = d.items || []; S.rev = d.rev;
-  const p = S.projects.find(x=>x.name===S.cur); if(p){ p.rev = d.rev; p.changes = S.items.length; }
+  // 列表一刷新就把「已经消失的选中项」清掉：Word/WPS 临时文件、被别人删掉的文件
+  // 在界面里已经点不到，却会一直留在提交目标里，让 svn 把整批提交拒掉
+  if(S.sel.size){
+    const alive = new Set(S.items.map(i=>i.path));
+    [...S.sel].forEach(p=>{ if(!alive.has(p)) S.sel.delete(p); });
+  }
+  const p = S.projects.find(x=>x.name===S.cur); if(p){ p.rev = d.rev; p.changes = selectableItems().length; }
   $('#prev').style.display='inline-block'; $('#prev').textContent = 'r' + d.rev;
   renderProjects();
   if(S.tab==='changes') renderStatus();
 }
+// Office 打开文档时生成的临时锁文件（.~xxx.docx / ~$xxx.docx）：随文档开关忽隐忽现，
+// 勾上了还会让 svn 整批拒绝提交 —— 未纳管的这类条目一律不进列表
+const OFFICE_TEMP_RE = /(^|\/)(\.~|~\$)/;
+function isOfficeTemp(p){ return OFFICE_TEMP_RE.test(p || ''); }
+function selectableItems(){
+  return S.items.filter(i => !(i.code === '?' && isOfficeTemp(i.path)));
+}
 function visibleItems(){
-  const all = S.items.filter(i=>i.code!=='I' && i.code!=='X');
+  const all = selectableItems().filter(i=>i.code!=='I' && i.code!=='X');
   return S.showUnver === false ? all.filter(i=>i.code!=='?') : all;
 }
-function unverCount(){ return S.items.filter(i=>i.code==='?').length; }
+function unverCount(){ return selectableItems().filter(i=>i.code==='?').length; }
 function topBar(shown, hidden){
   const ckAll = shown.length>0 && shown.every(i=>S.sel.has(i.path));
   return `
