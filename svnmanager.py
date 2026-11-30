@@ -1435,6 +1435,19 @@ td.act button.del:hover{background:rgba(255,59,48,.12)}
 .hint{font-size:11px;color:var(--muted)}
 .rowtop{display:flex;align-items:center;gap:8px;margin-bottom:8px}
 .selall{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);cursor:pointer;user-select:none}
+/* 按状态分类：顶部一排「按类勾选」的小按钮 + 列表里的分组表头 */
+.rowtop{flex-wrap:wrap}
+.gchips{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 8px}
+.gchip{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:14px;
+  background:var(--card);border:1px solid var(--line);font-size:11.5px;color:var(--fg);font-weight:500}
+.gchip:hover{background:var(--hover)}
+.gchip b{font-weight:700;color:var(--muted);font-variant-numeric:tabular-nums}
+.gchip.on{background:var(--accent-soft);border-color:var(--accent)}
+.gchip.part{border-color:var(--accent);border-style:dashed}
+tr.ghead td{background:var(--panel);border-bottom:1px solid var(--line);padding:6px 12px;font-size:12px}
+tr.ghead .gfold{cursor:pointer;color:var(--muted);margin-right:6px;user-select:none;display:inline-block;width:12px}
+tr.ghead b{font-weight:600}
+tr.ghead .badge{margin-right:6px}
 input[type=checkbox]{width:15px;height:15px;accent-color:var(--accent);cursor:pointer;margin:0}
 
 /* log */
@@ -1615,7 +1628,7 @@ tr.row.sent td::after{content:""}
 
 <script>
 const $ = s => document.querySelector(s);
-let S = {projects:[], cur:null, items:[], sel:new Set(), tab:'changes', rev:'?', showUnver:true};
+let S = {projects:[], cur:null, items:[], sel:new Set(), tab:'changes', rev:'?', showUnver:true, fold:{}};
 
 function toast(t, ms=2200){
   const el = $('#toast'); el.textContent = t; el.classList.add('on');
@@ -1723,8 +1736,29 @@ function visibleItems(){
   return S.showUnver === false ? all.filter(i=>i.code!=='?') : all;
 }
 function unverCount(){ return selectableItems().filter(i=>i.code==='?').length; }
+// 状态分类的顺序与名字：冲突/缺失最要紧，放最前；未纳管放最后
+const GROUP_ORDER = ['C','!','M','A','R','D','~','?'];
+const GROUP_NAME = {C:'冲突', '!':'缺失', M:'修改', A:'新增', R:'替换', D:'删除', '~':'不完整', '?':'未纳管'};
+function statusCounts(items){
+  const m = {};
+  items.forEach(i=>{ m[i.code] = (m[i.code]||0)+1; });
+  return m;
+}
+function groupList(items, code){ return items.filter(i=>i.code===code); }
+function chipState(list){
+  if(!list.length) return '';
+  const n = list.filter(i=>S.sel.has(i.path)).length;
+  return n === 0 ? '' : (n === list.length ? 'on' : 'part');
+}
 function topBar(shown, hidden){
   const ckAll = shown.length>0 && shown.every(i=>S.sel.has(i.path));
+  const cnt = statusCounts(shown);
+  const chips = GROUP_ORDER.filter(c=>cnt[c]).map(c=>{
+    const list = groupList(shown, c);
+    return `<button class="gchip ${chipState(list)}" onclick="toggleGroup('${c}')"
+      title="点一下：勾选这一类全部 ${cnt[c]} 项；再点一下取消">`
+      + `<span class="badge b-${c}">${c}</span>${GROUP_NAME[c]} <b>${cnt[c]}</b></button>`;
+  }).join('');
   return `
     <div class="rowtop">
       <label class="selall"><input type="checkbox" id="ckall" ${ckAll?'checked':''} ${shown.length?'':'disabled'} onchange="toggleAll(this.checked)"> 全选</label>
@@ -1732,7 +1766,8 @@ function topBar(shown, hidden){
         <input type="checkbox" ${S.showUnver?'checked':''} onchange="S.showUnver=this.checked;S.sel.clear();renderStatus()"> 含未纳管
       </label>
       <span class="hint">共 ${shown.length} 项 · 冲突 ${shown.filter(i=>i.code==='C').length}${hidden?` · 已隐藏 ${hidden} 个未纳管`:''}</span>
-    </div>`;
+    </div>
+    ${chips ? `<div class="gchips">${chips}</div>` : ''}`;
 }
 function renderStatus(){
   const el = $('#body');
@@ -1750,15 +1785,26 @@ function renderStatus(){
     const bd = $('#btnDel'); if(bd) bd.classList.add('off');
     return;
   }
-  el.innerHTML = topBar(items, hidden) + `
-    <table>
-      <thead><tr><th class="cb"></th><th style="width:140px">状态</th><th>路径</th><th style="width:92px">修改时间</th><th></th></tr></thead>
-      <tbody>
-      ${items.map((it,i)=>`
+  // 按状态分组：每组一个标题行（可折叠、可整类勾选），组内仍按修改时间倒序
+  const groups = GROUP_ORDER.map(c=>({code:c, list: groupList(items, c)})).filter(g=>g.list.length);
+  const rows = groups.map(g=>{
+    const folded = !!S.fold[g.code];
+    const selN = g.list.filter(i=>S.sel.has(i.path)).length;
+    const head = `
+        <tr class="ghead">
+          <td class="cb"><input type="checkbox" data-g="${g.code}" ${selN===g.list.length?'checked':''}
+              onchange="toggleGroup('${g.code}', this.checked)"></td>
+          <td colspan="4">
+            <span class="gfold" title="折叠/展开这一类" onclick="foldGroup('${g.code}')">${folded?'▸':'▾'}</span><span class="badge b-${g.code}">${g.code}</span><b>${GROUP_NAME[g.code]}</b>
+            <span class="hint" style="margin-left:8px">${g.list.length} 项${selN?` · 已选 ${selN}`:''}</span>
+          </td>
+        </tr>`;
+    if(folded) return head;
+    return head + g.list.map(it=>`
         <tr class="row ${S.sel.has(it.path)?'sel':''}" data-p="${esc(it.path)}">
           <td class="cb"><input type="checkbox" ${S.sel.has(it.path)?'checked':''}
-              onchange="toggleOne(${i},this.checked)"></td>
-          <td><span class="badge b-${esc(it.code)}">${esc(it.code)}</span><span class="badge lbl" style="color:var(--muted)">${esc(it.label)}</span></td>
+              onchange="toggleOne('${esc(it.path).replace(/'/g,"\\'")}',this.checked)"></td>
+          <td><span class="badge b-${esc(it.code)}" title="${esc(it.label)}">${esc(it.code)}</span></td>
           <td class="pth">${it.is_dir?'<span class="dir">▸</span>':''}${esc(it.path)}</td>
           <td class="tm" title="${fullTime(it.mtime)}">${fmtTime(it.mtime)}</td>
           <td class="act">
@@ -1767,19 +1813,36 @@ function renderStatus(){
             <button onclick="reveal('${esc(it.path).replace(/'/g,"\\'")}')">定位</button>
             <button class="del" onclick="delOne('${esc(it.path).replace(/'/g,"\\'")}')">删除</button>
           </td>
-        </tr>`).join('')}
-      </tbody>
+        </tr>`).join('');
+  }).join('');
+  el.innerHTML = topBar(items, hidden) + `
+    <table>
+      <thead><tr><th class="cb"></th><th style="width:56px">状态</th><th>路径</th><th style="width:92px">修改时间</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
     </table>`;
+  // 分组头的勾选框要能显示「选了其中一部分」
+  document.querySelectorAll('#body input[data-g]').forEach(cb=>{
+    const list = groupList(items, cb.getAttribute('data-g'));
+    const n = list.filter(i=>S.sel.has(i.path)).length;
+    cb.indeterminate = n > 0 && n < list.length;
+  });
   updateSelHint();
 }
 function toggleAll(on){
   visibleItems().forEach(i=> on?S.sel.add(i.path):S.sel.delete(i.path));
   renderStatus();
 }
-function toggleOne(i, on){
-  const it = visibleItems()[i];
-  if(!it) return;
-  on?S.sel.add(it.path):S.sel.delete(it.path);
+// 整类勾选/取消：on 省略就是切换（全选了就全取消，否则全选）
+function toggleGroup(code, on){
+  const list = groupList(visibleItems(), code);
+  const allSel = list.length > 0 && list.every(i=>S.sel.has(i.path));
+  const want = (on === undefined || on === null) ? !allSel : !!on;
+  list.forEach(i=> want ? S.sel.add(i.path) : S.sel.delete(i.path));
+  renderStatus();
+}
+function foldGroup(code){ S.fold[code] = !S.fold[code]; renderStatus(); }
+function toggleOne(path, on){
+  on?S.sel.add(path):S.sel.delete(path);
   renderStatus();
 }
 function updateSelHint(){
