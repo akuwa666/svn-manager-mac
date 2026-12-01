@@ -399,6 +399,9 @@ def parse_status(root):
             "path": rel, "code": code, "kind": kind,
             "label": label, "tree": tree_c,
             "is_dir": os.path.isdir(full), "mtime": mtime,
+            # 改名/移动：svn 记成「旧路径 deleted + 新路径 added」，两端必须同时提交
+            "moved_from": (wc.get("moved-from") or "").replace("\\", "/"),
+            "moved_to": (wc.get("moved-to") or "").replace("\\", "/"),
         })
     # 冲突/缺失置顶（需要处理），其余按本地修改时间倒序
     items.sort(key=lambda x: (
@@ -444,6 +447,9 @@ def _human_err(text):
         return "工作副本被上次中断留下的锁挡住：再点一次提交会自动清理重试"
     if "e155010" in tl or "was not found" in tl or "找不到节点" in t:
         return "有文件在本地被删掉了但没告诉 SVN：在该文件那一行点「删除」，再提交"
+    if "必须同时提交" in t or "moved from" in tl or "移入的" in t:
+        return ("这些新增文件是从旧文件改名/移动过来的。SVN 要求「新文件 + 被移走的旧文件」"
+                "在同一次提交里：把对应的「删除」项也勾上（或直接点「全选」）再提交")
     if "e200009" in tl or "not under version control" in tl:
         return ("有文件还没纳入版本控制（多半是 Word/WPS 的 .~ 临时锁文件）："
                 "这类条目已自动跳过，重新勾选要提交的文件再提交一次")
@@ -679,6 +685,35 @@ def _needs_add(items, paths):
     return [p for p in paths if p not in tracked and not _is_office_temp(p)]
 
 
+def _pair_moves(items, paths):
+    """SVN 要求「移动的另一端」在同一次提交里。
+
+    在 Finder 里改名/拖动会被 svn 记成一次 move：旧路径变成 D（带 moved-to），
+    新路径变成 A（带 moved-from）。只勾新增去提交，svn 会用 E200009 把整批拒掉。
+    这里把被漏掉的另一端自动补进提交目标。
+
+    返回 (补齐后的 paths, 新补上的路径列表)
+    """
+    by_path = {i["path"]: i for i in items}
+    sel = list(paths)
+    sel_set = set(sel)
+    added = []
+    changed = True
+    while changed:
+        changed = False
+        for p in list(sel):
+            it = by_path.get(p)
+            if not it:
+                continue
+            for other in (it.get("moved_from"), it.get("moved_to")):
+                if other and other in by_path and other not in sel_set:
+                    sel.append(other)
+                    sel_set.add(other)
+                    added.append(other)
+                    changed = True
+    return sel, added
+
+
 def _add_paths(root, items, paths, runner):
     """把未纳管项加进版本控制。
 
@@ -794,6 +829,13 @@ def _commit_worker(tid, root, paths, message, add_unversioned):
                        "重新勾选要提交的文件再提交")
                 return
 
+        # 0.6) 改名/移动的另一端必须一起提交：只勾了「新增」时把被移走的旧路径补进来
+        paths, moves = _pair_moves(items, paths)
+        if moves:
+            log("自动加入 %d 项被改名/移动的原路径（SVN 要求移动的两端一起提交）：" % len(moves))
+            for p in moves[:8]:
+                log("  · " + p)
+
         # 1) 未纳管项先 add 进版本控制（Office 临时锁文件永不入库）
         if add_unversioned:
             to_add = _needs_add(items, paths)
@@ -897,6 +939,8 @@ def do_commit(root, paths, message, add_unversioned=True):
         return {"ok": False,
                 "output": "选中的条目都不能提交：\n" + detail +
                           "\n\n（这些条目已自动跳过；重新勾选要提交的文件再提交）"}
+    # 改名/移动的另一端必须一起提交，否则 svn 报「必须同时提交」
+    paths, _moves = _pair_moves(items, paths)
     abs_paths = [safe_join(root, p) for p in paths]
 
     to_add = []
